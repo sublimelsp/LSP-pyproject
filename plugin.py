@@ -1,42 +1,30 @@
 from __future__ import annotations
 
-from http.client import HTTPResponse
 from LSP.plugin import IsApplicableContext
 from LSP.plugin import LspPlugin
 from LSP.plugin import OnPreStartContext
+from lsp_utils import download_and_extract_github_asset
+from lsp_utils import InstallDirectory
+from lsp_utils import PlatformAssets
+from lsp_utils import select_platform_asset
 from pathlib import Path
-from typing import cast
 from typing import final
 from typing_extensions import override
+import re
 import shutil
 import sublime
-import tarfile
-import urllib.request
-import zipfile
 
 TAG = "0.1.3"
-ARTIFACT_URL = "https://github.com/terror/pyproject/releases/download/{tag}/{filename}"
-ARTIFACT_ARCH_MAPPING = {
-    'x64': 'x86_64',
-    'arm64': 'aarch64',
-    'x32': False,
+REPOSITORY = "terror/pyproject"
+ASSETS: PlatformAssets = {
+    "linux-arm64": f"pyproject-{TAG}-aarch64-unknown-linux-gnu.tar.gz",
+    "linux-x64": f"pyproject-{TAG}-x86_64-unknown-linux-gnu.tar.gz",
+    "osx-arm64": f"pyproject-{TAG}-aarch64-apple-darwin.tar.gz",
+    "osx-x64": f"pyproject-{TAG}-x86_64-apple-darwin.tar.gz",
+    "windows-arm64": f"pyproject-{TAG}-aarch64-pc-windows-msvc.zip",
+    "windows-x64": f"pyproject-{TAG}-x86_64-pc-windows-msvc.zip",
 }
-ARTIFACT_PLATFORM_MAPPING = {
-    'windows': 'pc-windows-msvc',
-    'osx': 'apple-darwin',
-    'linux': 'unknown-linux-gnu',
-}
-
-
-def get_artifact_name() -> str:
-    sublime_arch = sublime.arch()
-    arch = ARTIFACT_ARCH_MAPPING[sublime_arch]
-    if arch is False:
-        raise RuntimeError(f'Unsupported architecture: {sublime_arch}')
-    sublime_platform = sublime.platform()
-    platform = ARTIFACT_PLATFORM_MAPPING[sublime_platform]
-    extension = 'zip' if sublime_platform == 'windows' else 'tar.gz'
-    return f'pyproject-{TAG}-{arch}-{platform}.{extension}'
+BINARY = "pyproject.exe" if sublime.platform() == "windows" else "pyproject"
 
 
 @final
@@ -45,21 +33,13 @@ class LspPyproject(LspPlugin):
     @classmethod
     @override
     def on_pre_start_async(cls, context: OnPreStartContext) -> None:
-        if cls.needs_update_or_installation():
-            cls.install_or_update()
-
-    @classmethod
-    def basedir(cls) -> Path:
-        return cls.plugin_storage_path
-
-    @classmethod
-    def server_version(cls) -> str:
-        return TAG
-
-    @classmethod
-    def current_server_version(cls) -> str:
-        with open(cls.basedir() / "VERSION", "r") as fp:
-            return fp.read()
+        asset = select_platform_asset(ASSETS)
+        install_dir = InstallDirectory(cls.plugin_storage_path, "server", TAG, asset)
+        server_dir = install_dir.install(
+            lambda path: download_and_extract_github_asset(REPOSITORY, TAG, asset, path, executables=[BINARY])
+        )
+        cls.remove_legacy_installation()
+        context.variables["server_path"] = str(server_dir / BINARY)
 
     @classmethod
     @override
@@ -68,43 +48,28 @@ class LspPyproject(LspPlugin):
         return is_applicable and bool(filename := context.view.file_name()) and Path(filename).name == 'pyproject.toml'
 
     @classmethod
-    def needs_update_or_installation(cls) -> bool:
-        try:
-            return cls.server_version() != cls.current_server_version()
-        except OSError:
-            return True
-
-    @classmethod
-    def install_or_update(cls) -> None:
-        try:
-            if cls.basedir().is_dir():
-                shutil.rmtree(cls.basedir())
-            cls.basedir().mkdir(parents=True, exist_ok=True)
-            version = cls.server_version()
-            is_windows = sublime.platform() == "windows"
-            extension = "zip" if is_windows else "tar.gz"
-            archive_file = cls.basedir() / f"artifact.{extension}"
-            server_binary_filename = "pyproject.exe" if is_windows else "pyproject"
-            url = ARTIFACT_URL.format(tag=TAG, filename=get_artifact_name())
-            with urllib.request.urlopen(url) as fp:
-                with open(archive_file, "wb") as f:
-                    f.write(cast(HTTPResponse, fp).read())
-            if is_windows:
-                with zipfile.ZipFile(archive_file, "r") as zip_ref:
-                    zip_ref.extract(server_binary_filename, cls.basedir())
-            else:
-                with tarfile.open(archive_file) as fp:
-                    names = fp.getnames()
-                    bad_members = [x for x in names if x.startswith('/') or x.startswith('..')]
-                    if bad_members:
-                        raise Exception(f'{archive_file} appears to be malicious, bad filenames: {bad_members}')
-                    fp.extractall(cls.basedir())
-            archive_file.unlink()
-            with open(cls.basedir() / "VERSION", "w") as fp:
-                fp.write(version)
-        except BaseException:
-            shutil.rmtree(cls.basedir(), ignore_errors=True)
-            raise
+    def remove_legacy_installation(cls) -> None:
+        """Remove the server that previous releases extracted directly into the package storage."""
+        storage_path = cls.plugin_storage_path
+        version_file = storage_path / "VERSION"
+        if not version_file.is_file():
+            return
+        install_dir_pattern = re.compile(r"server-[0-9a-f]{8}")
+        removed_all = True
+        for path in storage_path.iterdir():
+            if path == version_file or install_dir_pattern.fullmatch(path.name):
+                continue
+            try:
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+            except OSError:
+                removed_all = False
+        # The VERSION file goes last, so that files still locked by a running server (on Windows) are retried on the
+        # next start.
+        if removed_all:
+            version_file.unlink()
 
 
 def plugin_loaded() -> None:
